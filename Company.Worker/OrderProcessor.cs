@@ -1,5 +1,8 @@
 ﻿using Company.Core.Interfaces;
+using Hangfire;
+using Hangfire.Logging;
 using Microsoft.Data.SqlClient;
+using System;
 
 namespace Company.Worker;
 
@@ -13,6 +16,11 @@ public class OrderProcessor : IOrderProcessor
         _configuration = configuration;
     }
 
+    // [AutomaticRetry(Attempts = 3)] Bu metoda özel: En fazla 3 kere dene ve denemeler arasında rastgele süreler yerine sabit/akıllı gecikmeyi koru
+    // [AutomaticRetry(Attempts = 0)] // Sıfır tekrar, anında fail.
+
+    // Eğer 3 veya 5 deneme bittikten sonra iş tamamen Failed durumuna düşerken arka planda log atmak, Slack'e bildirim geçmek veya DB'de sipariş durumunu Status = 99(Başarısız Sipariş) gibi bir şeye çekmek istersen, attribute içine bunu da söyleyebiliyorsun:
+    // [AutomaticRetry(Attempts = 3, OnAttemptsExceeded = AttemptsExceededAction.Fail)]
     public async Task SendOrderEmail(int orderId)
     {
         var connectionString = _configuration.GetConnectionString("DefaultConnection");

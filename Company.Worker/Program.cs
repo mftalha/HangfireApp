@@ -7,6 +7,16 @@ var builder = Host.CreateApplicationBuilder(args);
 
 #region Hangfire
 
+/*
+builder.Services.AddHangfire((provider, config) =>
+{
+    config.UseSqlServerStorage(builder.Configuration.GetConnectionString("DefaultConnection"));
+
+    // Global filtre olarak ekliyoruz: Tüm joblar artýk en fazla 5 kere denenecek
+    config.UseFilter(new AutomaticRetryAttribute { Attempts = 5 });
+})
+*/
+
 // Hangfire konfigürasyonlarý...
 builder.Services.AddHangfire(config => config.UseSqlServerStorage(builder.Configuration.GetConnectionString("DefaultConnection")));
 builder.Services.AddHangfireServer();

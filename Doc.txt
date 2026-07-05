@@ -1,0 +1,121 @@
+M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M
+MÝMARÝ NOT: HANGFIRE VE ÝLERÝ SEVÝYE VERÝTABANI TRANSACTION YÖNETÝMÝ
+M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M
+
+1. BACKGROUND JOB MANTIÐI VE HANGFIRE NEDÝR?
+--------------------------------------------------------------------------------
+Modern ve yüksek trafikli backend mimarilerinde kullanýcýyý HTTP istek-cevap (Request-Response) hattýnda bekletmemek esastýr. Sipariþ verme, mail/SMS gönderme veya dýþ API'lere baðýmlý iþlerin ne kadar süreceði öngörülemez.
+
+* Hangfire Nedir? Arka plan iþlerini (Background Jobs), zamanlanmýþ görevleri (Recurring/Cron Jobs) ve kuyruk yönetimini iliþkisel bir veritabaný (Persistent Storage - MSSQL) güvencesiyle yöneten kütüphanedir.
+* Neden Standart .NET Async Yapýlarý (Task.Run) Yetmez? Task.Run veya standart Thread yapýlarý tamamen RAM (In-Memory) üzerinde yaþar. Uygulama havuzu (IIS/Kestrel Application Pool) geri dönüþtürüldüðünde (Recycle), sunucu güncellendiðinde veya anlýk çökmelerde RAM'deki tüm kuyruk uçar, veri kaybolur. Hangfire ise iþi diske (SQL Server) yazdýðý için sistem kapansa bile veri asla kaybolmaz.
+
+
+2. ENQUEUE SÜRECÝ VE INTERFACE KULLANIMI
+--------------------------------------------------------------------------------
+Kod Örneði:
+BackgroundJob.Enqueue<IOrderProcessor>(processor => processor.SendOrderEmail(newOrderId));
+
+Arka Planda Ne Dönüyor?
+1. Bu satýr tetiklendiði an, mail gönderme kodu çalýþmaz. C# derleyicisi bu satýrý bir Expression (Ýfade Aðacý) olarak ele alýr.
+2. Hangfire, hedef interface adýný (IOrderProcessor), metodun adýný (SendOrderEmail) ve verilen parametreyi (newOrderId) alýr.
+3. Bu verileri paketleyip JSON formatýna getirir ve SQL Server'daki [Hangfire.Job] tablosuna anýnda INSERT eder.
+
+Neden Somut Sýnýf Deðil de Interface Veriyoruz?
+* Reflection ve DI Container: Worker servis uyandýðýnda, veritabanýndan string olarak okuduðu bu interface adresini .NET Dependency Injection (DI) Container'ýna sorar. Arkasýndaki somut sýnýfý (OrderProcessor) bulup dinamik olarak ayaða kaldýrýr.
+* Mimari Baðýmsýzlýk: API katmanýnýn, iþ mantýðýnýn döndüðü somut sýnýflara doðrudan baðýmlý olmasýný engeller. Katmanlar arasý iletiþimi temiz tutar (Clean/Onion Architecture).
+
+
+3. ASYNC YAPILAR, CONTROLLER VE BAÐLANTI YÖNETÝMÝ
+--------------------------------------------------------------------------------
+Controller tarafýnda iþlemleri async/await mimarisiyle ve using bloklarý içinde yönetmek veritabaný þiþmelerini engeller:
+
+Kod Örneði:
+using (var connection = new SqlConnection(connectionString))
+{
+    await connection.OpenAsync();
+    using (var transaction = connection.BeginTransaction())
+    {
+        // SQL Komutlarý...
+    }
+}
+
+* Baðlantý Havuzu (Connection Pooling): using bloðu bittiðinde baðlantý fiziksel olarak kapatýlmaz, diðer isteklerin kullanabilmesi için SQL Server baðlantý havuzuna temiz bir þekilde iade edilir.
+* Async IO Ýþlemleri: OpenAsync, ExecuteScalarAsync gibi metotlar kullanýldýðýnda, veritabanýndan yanýt beklenirken IIS/Kestrel üzerindeki ana thread serbest kalýr ve diðer müþterilere hizmet vermeye devam eder.
+
+
+4. TRANSACTION YÖNETÝMÝ VE SQL KÝLÝT (LOCK) MEKANÝZMASI
+--------------------------------------------------------------------------------
+Kod Örneði:
+using (var transaction = connection.BeginTransaction())
+{
+    // 1. Taslak olarak ID Alýndý (Satýr/Tablo kilitlendi)
+    int newOrderId = (int)command.ExecuteScalar(); 
+
+    // 2. Kilit kalktý ve mühürlendi
+    transaction.Commit(); 
+
+    // 3. Resmileþen ID, Hangfire kuyruðuna güvenle fýrlatýldý
+    BackgroundJob.Enqueue<IOrderProcessor>(...); 
+}
+
+Transaction ve Kilit Neden Gerekli?
+* Identity Rezervasyonu: ExecuteScalar çalýþtýðý an, SQL Server ilgili satýrý loga yazar ve otomatik artan ID'yi rezerve eder. Ayný salisede gelen baþka bir isteðin ayný ID'yi almasýný (Identity Collision) engellemek için o satýra iþlem bitene kadar kilit (Exclusive Lock) koyar. 
+* Commit Sýralamasý (Ölümcül Hata - Deadlock): Eðer Commit() emrini BackgroundJob.Enqueue satýrýnýn altýna koyarsak; API tarafý kilidi kaldýrmadan Hangfire Worker servisi o veriyi SELECT ile okumaya çalýþýr. API Worker'ý, Worker API'yi bekler ve sistem kilitlenir. Önce Commit ile kilit açýlmalý, sonra iþ kuyruða atýlmalýdýr.
+
+
+5. TETÝKLEME (POLLING VS. SIGNAL) MANTIÐI
+--------------------------------------------------------------------------------
+Hangfire, veritabanýný sürekli SELECT * sorgularýyla yorarak diski aðlatmaz. Arkada hibrit ve akýllý bir mekanizma çalýþýr:
+
+* 1. Anlýk Sinyal (App Locks / Service Broker): API projesi [Hangfire.Job] tablosuna veriyi yazdýðý an, SQL Server arka planda bir event fýrlatýr. Worker servis, açýk tuttuðu baðlantý üzerinden bu sinyali alýr ve týpký RabbitMQ mantýðýndaki gibi milisaniyeler içinde uyanýp iþi kapar.
+* 2. Rutin Kontrol (15 Saniyelik Polling): Að dalgalanmasý veya anlýk kesintiler yüzünden sinyal Worker'a ulaþamazsa, Worker her 15 saniyede bir gidip tabloyu göz ucuyla kontrol eder. Bu Hangfire'ýn kendi iç sigortasýdýr.
+
+
+6. OKUMA STRATEJÝLERÝ (NOLOCK VS. SNAPSHOT ISOLATION)
+--------------------------------------------------------------------------------
+Transaction kilitlerinin yoðun okuma iþlemlerini engellememesi için iki yöntem uygulanýr:
+
+* Kirli Okuma (WITH (NOLOCK)): Kilitleri görmezden gelerek o an havada uçuþan, henüz Commit edilmemiþ taslak veriyi (Insert veya Update fark etmeksizin) okur. Çok hýzlýdýr ancak veri Rollback olursa hiç var olmamýþ bir veriyi okuma riski (Dirty Read) taþýr. Finansal verilerde kullanýlmaz.
+* Snapshot Isolation (Kurumsal Çözüm): Yazma iþlemi baþladýðýnda SQL Server verinin temiz/onaylanmýþ son halini tempdb'ye kopyalar. Okuma yapmak isteyenler kilitlere takýlmadan bu temiz versiyonu okur. Yazma iþlemi okumayý, okuma iþlemi de yazmayý bloklamaz.
+
+
+7. SÝSTEM ÇÖKMELERÝ VE CRON JOB (SÝGORTA) GÖREVÝ
+--------------------------------------------------------------------------------
+En Büyük Risk: API projesi veriyi Orders tablosuna yazýp Commit yaptýktan sonra, tam Hangfire'a fýrlatacakken (Enqueue satýrýnda) sunucu elektriði kesilirse ne olur? 
+* Hangfire'ýn bu sipariþten asla haberi olmaz, durumu Status = 0 olarak veritabanýnda öksüz kalýr.
+* Hangfire'ýn 15 saniyelik iç kontrolü bunu çözemez çünkü [Hangfire.Job] tablosu bomboþtur.
+
+Çözüm (10 Dakikalýk Sigorta Ýþlem):
+Sistemde sürekli çalýþan bir RecurringJob (Cron) olmalýdýr. Bu görev Hangfire tablolarýna deðil, ana iþ tablosuna bakar: "Durumu 0 olan ve üzerinden 15 dakika geçmiþ sipariþ var mý?" diye kontrol eder, yetim kalmýþ verileri bulup tekrar kuyruða fýrlatýr. Bu sistemin asýl emniyet kemeridir.
+
+
+8. CANLI ORTAM (PRODUCTION) VE HATA YÖNETÝMÝ
+--------------------------------------------------------------------------------
+Ýþlemler kuyruktayken þu statüleri alýr: Enqueued -> Processing -> Succeeded / Failed.
+
+Canlýya çýkarken dikkat edilmesi gereken 3 Altýn Kural:
+1. Hafif Parametre (Light Payload): Kuyruða asla tüm Order nesnesini yollama, sadece orderId yolla. Worker servis çalýþacaðý an güncel veriyi DB'den kendisi çeksin. Böylece hem DB þiþmez hem veri bayatlamaz.
+2. Tekrarlanabilirlik (Idempotency): Hata anýnda Hangfire iþi tekrar deneyebilir (Default 10 kere). Metodun iki kere çalýþmasý ihtimaline karþý giriþine mutlaka if (Status == 1) return; gibi "bu iþ zaten yapýlmýþ mý?" kontrolü konulmalýdýr (Mükerrer iþlemi engellemek için).
+3. Arayüz Güvenliði: /hangfire dashboard arayüzü canlý ortamda yetkilendirme (Authorization Filter) olmadan açýk býrakýlmamalýdýr, dýþarýdan müdahaleye tamamen kapatýlmalýdýr.
+
+
+9. SIKÇA SORULAN SORULAR VE KRÝTÝK CEVAPLAR
+--------------------------------------------------------------------------------
+
+Soru 1: Ekleme veya güncelleme kilitliyken okuma yapýlmasý sorun yaratýr mý? Büyük sistemlerde kilitliyken okuma devam etmeli mi?
+Cevap: Harika bir kurumsal mimari sorusudur. Evet, büyük ve yoðun sistemlerde yazma (Write) iþlemi, okuma (Read) iþlemini asla engellememelidir. Ancak hiçbir ayar yapmazsanýz SQL Server varsayýlan olarak veriyi korumak için okumak isteyeni de kilit kalkana kadar sýraya sokar. Büyük sistemlerde bu çýkmazý aþmak için ya raporlama ekranlarýnda "WITH (NOLOCK)" kullanýlýr ya da daha profesyonel bir çözüm olan veritabaný seviyesinde "Snapshot Isolation (Satýr Sürümleme - RCSI)" aktif edilir. Böylece biri yazarken, okuyan kiþi o verinin tempdb'deki son onaylanmýþ temiz halini okur ve sistem durmaksýzýn akar.
+
+Soru 2: WITH (NOLOCK) kullandýðýmýzda o taslak halindeki veriyi de mi çekiyor? Ekleme veya güncellemedeki o anlýk transaction verisini kapsýyor mu?
+Cevap: Aynen öyle. NOLOCK kullandýðýn an SQL Server'a "Kilit milityok dinleme, kurallarý çiðne" demiþ olursun. Eðer bir kullanýcý transaction açýp içeride bir veriyi UPDATE ile 1000 TL'den 5000 TL'ye çektiyse veya INSERT ile yeni bir satýr eklediyse ve henüz COMMIT demediyse, sen NOLOCK ile sorgu attýðýn an o henüz resmiyet kazanmamýþ, havada asýlý duran "taslak veriyi" çat diye okursun. Risk þudur; içerideki adam iþlemi iptal edip ROLLBACK yaparsa, sen aslýnda veritabanýnda hiç var olmamýþ kirli bir veriyi (Dirty Read) okumuþ olursun.
+
+Soru 3: BackgroundJob.Enqueue satýrý Commit'ten sonra gelse de neden hala "using (transaction)" bloðunun içinde duruyor? Buradaki yazmayý da geri çekiyor mu?
+Cevap: Veritabaný açýsýndan Commit satýrý çalýþtýrýldýðý AN o transaction resmen kapanmýþ ve mühürlenmiþtir. Enqueue satýrýnýn süslü parantezlerin (using bloðunun) içinde durmasý sadece C# kapsamý (scope) ve deðiþken eriþimi (newOrderId deðiþkenini kullanabilmek) içindir. Commit'ten sonra Hangfire satýrýnda kod patlasa bile SQL Server sipariþ tablosuna yazdýðý veriyi asla geri çekmez (Rollback yapmaz). Hangfire bu aþamada tamamen baðýmsýz, düz ve kilitsiz bir INSERT sorgusu atarak kendi tablosuna notunu yazar.
+
+Soru 4: Worker servis bu iþi ne kadar süre sonra tetikliyor? Sürekli tabloyu mu kontrol ediyor yoksa bir tetikleme mi bekliyor?
+Cevap: Hangfire burada harika bir hibrit sinyalizasyon mimarisi kullanýr (Týpký RabbitMQ'daki açýk kanal mantýðý gibi). API veriyi [Hangfire.Job] tablosuna yazdýðý salisede, SQL Server arka planda internal bir kilit/sinyal fýrlatýr. Worker servis, SQL ile sürekli açýk tuttuðu kanal üzerinden bu zili duyduðu an milisaniyeler içinde anýnda uyanýr ve iþi kapar. Sinyalin kaçma ihtimaline karþý da ikinci bir sigorta olarak arka planda her 15 saniyede bir rutin tablo kontrolü (Polling) yapar.
+
+Soru 5: Hangfire State tablosunda neden sýrayla Enqueued, Processing, Succeeded durumlarýný atýyor? Çoklu sunucu mimarisi için mi?
+Cevap: Kesinlikle doðru. Hangfire daðýtýk (Distributed) çalýþabilen bir yapýdýr. Ayný veritabanýna baðlý 10 tane Worker sunucun olabilir. 1. Sunucu kuyruktaki bir iþi kaptýðý an durumunu anýnda "Processing" yapar ve üzerine kendi adýný yazar. Böylece diðer 9 sunucu o iþin kapýldýðýný anlar ve pas geçer. Bu sayede ayný müþteriye mükerrer iþlem yapýlmasý (örneðin iki kere mail gitmesi veya karttan çift para çekilmesi) engellenir. Metot baþarýyla bitince durum "Succeeded" olur. Buradaki State yapýsý, þirketlerde tablolarda kullanýlan Status (1: Aktif, 0: Pasif) mantýðýnýn akýllý bir Durum Makinesi (State Machine) halidir.
+
+Soru 6: Hangfire zaten arka planda 15 saniyede bir kontrol ediyorsa, bizim yazdýðýmýz o 10 dakikalýk CRON (Sigorta) Job'ýna neden gerek var?
+Cevap: Çok kritik bir tablo farký var. Hangfire'ýn 15 saniyelik iç kontrolü sadece KENDÝ TABLOSUNA (Hangfire.Job) baþarýyla yazýlmýþ ama sinyal hatasýyla uyanamamýþ iþleri kurtarýr. Ancak sipariþi ana tabloya yazýp Commit ettikten sonra, daha Hangfire satýrýna gelemeden sunucunun elektriði kesilirse, veri Hangfire tablosuna hiç yazýlamaz. Hangfire kendi tablosu boþ olduðu için bu yetim veriden asla haberdar olamaz. Ýþte bizim yazdýðýmýz 10 dakikalýk Cron Job, Hangfire tablolarýna deðil, senin gerçek iþ tablon olan "Orders" tablosuna bakar ve kuyruða girmeye ömrü yetmemiþ o öksüz kayýtlarý bulup elinden tutarak kuyruða fýrlatýr. Sistem için hayati bir emniyet kemeridir.
