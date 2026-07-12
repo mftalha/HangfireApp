@@ -1,4 +1,7 @@
 using Hangfire;
+using Hangfire.Dashboard;
+using HangfireBasicAuthenticationFilter;
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
@@ -35,7 +38,30 @@ app.UseAuthorization();
 
 #region Hangfire
 // Hangfire Dashboard ekranýný API üzerinde açýyoruz
-app.UseHangfireDashboard("/hangfire");
+//app.UseHangfireDashboard("/hangfire");
+
+// Eðer canlý ortamdaysak (Production), paneli dýþ dünyaya tamamen kapatýyoruz
+if (app.Environment.IsDevelopment() || app.Environment.IsStaging())
+{
+    string hangfireUser = builder.Configuration["HangfireSettings:UserName"]!;
+    string hangfirePass = builder.Configuration["HangfireSettings:Password"]!;
+
+    app.UseHangfireDashboard("/hangfire", new DashboardOptions
+    {
+        Authorization = new[] { new HangfireCustomBasicAuthenticationFilter
+        {
+            User = hangfireUser,
+            Pass = hangfirePass
+        }}
+
+        // CRITICAL: Bu satýr sayesinde kimse canlýda iþleri silemez veya bozamaz, sadece izler! => dashboard daki sil, tetikle gibi þeyleri kaldýrýyor sadece izleme kalýyor.
+        //IsReadOnlyFunc = (DashboardContext context) => true
+
+    });
+}
+
+
+
 #endregion
 
 
