@@ -2,6 +2,15 @@ M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M
 MÝMARÝ NOT: HANGFIRE VE ÝLERÝ SEVÝYE VERÝTABANI TRANSACTION YÖNETÝMÝ
 M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M M
 
+** 
+-----------------------------------
+Api projesinde dashboard ekraný için güvenlik
+
+* username ve password þifreleri kondu
+* sadece okuma yapabilme gibi özellikler eklendi yorum satýrýna alýndý => dashboard ekrandan jobu tetikle veya sil gibi þeylerin tetiklenmesini engellemek için.
+* sadece development ortamda çalýssýn canlýda dashboard görülmesin gibi if eklendi.
+
+
 1. BACKGROUND JOB MANTIÐI VE HANGFIRE NEDÝR?
 --------------------------------------------------------------------------------
 Modern ve yüksek trafikli backend mimarilerinde kullanýcýyý HTTP istek-cevap (Request-Response) hattýnda bekletmemek esastýr. Sipariþ verme, mail/SMS gönderme veya dýþ API'lere baðýmlý iþlerin ne kadar süreceði öngörülemez.
